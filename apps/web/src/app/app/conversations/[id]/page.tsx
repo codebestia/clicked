@@ -10,8 +10,8 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { useParams } from 'next/navigation';
-import { API_BASE_URL } from '@/lib/api';
+import { useParams, useRouter } from 'next/navigation';
+import { API_BASE_URL, apiFetch } from '@/lib/api';
 import { useSocket } from '@/hooks/useSocket';
 import { emitSocketEnvelope } from '@/lib/realtime';
 import { useAuth } from '@/components/auth/useAuth';
@@ -119,10 +119,6 @@ const EMPTY_SAFETY_STATE: SafetyState = {
   loading: true,
   error: null,
 };
-
-function authHeaders(token: string) {
-  return { Authorization: `Bearer ${token}` };
-}
 
 function formatTime(iso: string) {
   return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
@@ -241,7 +237,8 @@ function isRelevantKeyChangeEvent(payload: unknown, userIds: Set<string>, conver
 
 export default function ConversationPage() {
   const { id } = useParams<{ id: string }>();
-  const { token, loading: authLoading } = useAuth();
+  const { token, loading: authLoading, clearToken } = useAuth();
+  const router = useRouter();
   const socket = useSocket(token);
 
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
@@ -255,6 +252,16 @@ export default function ConversationPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [sendText, setSendText] = useState('');
   const [sending, setSending] = useState(false);
+
+  const handleUnauthorized = useCallback(
+    (response: Response) => {
+      if (response.status !== 401) return false;
+      clearToken();
+      router.replace('/');
+      return true;
+    },
+    [clearToken, router],
+  );
 
   const { messages: inboundMessages } = useInboundPipeline({
     socket,
@@ -372,10 +379,11 @@ export default function ConversationPage() {
       }));
 
       try {
-        const response = await fetch(`${API_BASE_URL}/users/${userId}/key-fingerprint`, {
-          headers: authHeaders(token),
+        const response = await apiFetch(`/users/${userId}/key-fingerprint`, {
+          headers: { Authorization: `Bearer ${token}` },
         });
 
+        if (handleUnauthorized(response)) return;
         if (!response.ok) {
           throw new Error('Safety number unavailable');
         }
@@ -410,7 +418,7 @@ export default function ConversationPage() {
         }));
       }
     },
-    [token],
+    [handleUnauthorized, token],
   );
 
   useEffect(() => {
@@ -429,10 +437,20 @@ export default function ConversationPage() {
 
       try {
         const [meResponse, conversationResponse, messagesResponse] = await Promise.all([
-          fetch(`${API_BASE_URL}/users/me`, { headers: authHeaders(token) }),
-          fetch(`${API_BASE_URL}/conversations/${id}`, { headers: authHeaders(token) }),
-          fetch(`${API_BASE_URL}/conversations/${id}/messages`, { headers: authHeaders(token) }),
+          apiFetch('/users/me', { headers: { Authorization: `Bearer ${token}` } }),
+          apiFetch(`/conversations/${id}`, { headers: { Authorization: `Bearer ${token}` } }),
+          apiFetch(`/conversations/${id}/messages`, {
+            headers: { Authorization: `Bearer ${token}` },
+          }),
         ]);
+
+        const unauthorizedResponse = [meResponse, conversationResponse, messagesResponse].find(
+          (response) => response.status === 401,
+        );
+        if (unauthorizedResponse) {
+          handleUnauthorized(unauthorizedResponse);
+          return;
+        }
 
         if (!meResponse.ok) throw new Error('Unable to load current user');
         if (!conversationResponse.ok) throw new Error('Unable to load conversation');
@@ -462,7 +480,7 @@ export default function ConversationPage() {
     return () => {
       cancelled = true;
     };
-  }, [authLoading, id, token]);
+  }, [authLoading, handleUnauthorized, id, token]);
 
   useEffect(() => {
     contacts.forEach((member) => {
